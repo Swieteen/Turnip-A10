@@ -29,29 +29,52 @@ jobs:
           git clone --depth 1 --branch ${{ github.event.inputs.mesa_tag }} \
             https://gitlab.freedesktop.org/mesa/mesa.git mesa-src
 
-      - name: Fix Android 10 Linker Dependencies & NativeWindow
+      - name: Fix Android 10 Linker Dependencies
         run: |
           cd mesa-src
+          python3 - <<'PY'
+          import pathlib
+
+          hw = pathlib.Path("src/android_stub/hardware_stub.cpp")
+          hw_text = hw.read_text()
+          if "dlopen" not in hw_text:
+              hw_text = "#include <dlfcn.h>\n" + hw_text.replace(
+                  "return -ENOSYS;",
+                  'static void *lib = dlopen("libhardware.so", RTLD_NOW);\n'
+                  '   if (lib) {\n'
+                  '      auto fn = reinterpret_cast<decltype(&hw_get_module)>(dlsym(lib, "hw_get_module"));\n'
+                  '      if (fn) return fn(id, module);\n'
+                  '   }\n'
+                  '   return -ENOSYS;'
+              )
+              hw.write_text(hw_text)
+          PY
+
           cat <<EOF > src/android_stub/meson.build
           if with_android_stub
-            cc = meson.get_compiler('cpp')
-            stub_libs = []
+            static_stubs = []
             foreach lib : ['backtrace', 'cutils', 'hardware']
-              stub_libs += static_library(
+              static_stubs += static_library(
                 lib,
                 files(lib + '_stub.cpp'),
                 include_directories : inc_include,
               )
             endforeach
 
+            shared_stubs = []
+            foreach lib : ['nativewindow', 'sync']
+              shared_stubs += shared_library(
+                lib,
+                files(lib + '_stub.cpp'),
+                include_directories : inc_include,
+                install : false,
+              )
+            endforeach
+
             dep_android = declare_dependency(
-              link_whole : stub_libs,
+              link_whole : static_stubs,
+              link_with : shared_stubs,
               include_directories : inc_include,
-              dependencies : [
-                cc.find_library('nativewindow'),
-                cc.find_library('sync'),
-                cc.find_library('log'),
-              ],
             )
           endif
           EOF
@@ -108,7 +131,7 @@ jobs:
           readelf -d out/libvulkan_freedreno.so | grep NEEDED
 
           if readelf -d out/libvulkan_freedreno.so | grep -E "lib(cutils|hardware|backtrace)\.so"; then
-            echo "ERROR: Masih ada dependency private Android yang diblokir Android 10!"
+            echo "ERROR: Masih ada dependency private Android!"
             exit 1
           fi
 
