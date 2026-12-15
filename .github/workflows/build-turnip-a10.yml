@@ -29,54 +29,32 @@ jobs:
           git clone --depth 1 --branch ${{ github.event.inputs.mesa_tag }} \
             https://gitlab.freedesktop.org/mesa/mesa.git mesa-src
 
-      - name: Patch Android Stubs for Runtime Display Output
+      - name: Fix Android 10 Linker Dependencies & NativeWindow
         run: |
           cd mesa-src
-          python3 - <<'PY'
-          import re, pathlib
+          cat <<EOF > src/android_stub/meson.build
+          if with_android_stub
+            cc = meson.get_compiler('cpp')
+            stub_libs = []
+            foreach lib : ['backtrace', 'cutils', 'hardware']
+              stub_libs += static_library(
+                lib,
+                files(lib + '_stub.cpp'),
+                include_directories : inc_include,
+              )
+            endforeach
 
-          targets = {
-              "src/android_stub/nativewindow_stub.cpp": "libnativewindow.so",
-              "src/android_stub/hardware_stub.cpp": "libhardware.so",
-              "src/android_stub/sync_stub.cpp": "libsync.so",
-          }
-
-          func_re = re.compile(
-              r'([A-Za-z_][\w\s\*]*?)\b([A-Za-z_]\w*)\s*\(([^()]*)\)\s*\{',
-              re.MULTILINE
-          )
-
-          for path_str, so_name in targets.items():
-              p = pathlib.Path(path_str)
-              if not p.exists():
-                  continue
-              text = p.read_text()
-              if "#include <dlfcn.h>" not in text:
-                  text = "#include <dlfcn.h>\n" + text
-
-              def repl(m):
-                  ret_type = m.group(1).strip()
-                  func_name = m.group(2).strip()
-                  params = m.group(3).strip()
-                  if func_name in ("if", "for", "while", "switch"):
-                      return m.group(0)
-                  args = []
-                  if params and params != "void":
-                      for param in params.split(","):
-                          id_m = re.search(r'([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*$', param.strip())
-                          if id_m:
-                              args.append(id_m.group(1))
-                  arg_str = ", ".join(args)
-                  call_stmt = f"if (fn) {{ fn({arg_str}); return; }}" if ret_type == "void" else f"if (fn) return fn({arg_str});"
-                  inject = (
-                      f"\n   static void *lib = dlopen(\"{so_name}\", RTLD_NOW);"
-                      f"\n   static auto fn = lib ? reinterpret_cast<decltype(&{func_name})>(dlsym(lib, \"{func_name}\")) : nullptr;"
-                      f"\n   {call_stmt}"
-                  )
-                  return m.group(0) + inject
-
-              p.write_text(func_re.sub(repl, text))
-          PY
+            dep_android = declare_dependency(
+              link_whole : stub_libs,
+              include_directories : inc_include,
+              dependencies : [
+                cc.find_library('nativewindow'),
+                cc.find_library('sync'),
+                cc.find_library('log'),
+              ],
+            )
+          endif
+          EOF
 
       - name: Create Meson Cross File (aarch64-linux-android29)
         run: |
@@ -125,6 +103,14 @@ jobs:
           mkdir -p out
           cp mesa-src/build-a10/src/freedreno/vulkan/libvulkan_freedreno.so out/
           $HOME/ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip out/libvulkan_freedreno.so
+
+          echo "=== Library Dependencies (DT_NEEDED) ==="
+          readelf -d out/libvulkan_freedreno.so | grep NEEDED
+
+          if readelf -d out/libvulkan_freedreno.so | grep -E "lib(cutils|hardware|backtrace)\.so"; then
+            echo "ERROR: Masih ada dependency private Android yang diblokir Android 10!"
+            exit 1
+          fi
 
           if readelf -V out/libvulkan_freedreno.so | grep -E "LIBC_(R|S|T|U)"; then
             echo "ERROR: Ditemukan simbol Android 11+!"
