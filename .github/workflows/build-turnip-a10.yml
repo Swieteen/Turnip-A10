@@ -1,0 +1,156 @@
+name: Build Turnip Android 10 (Adreno 630 - Vulkan 1.3)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_tag:
+        description: 'Tag Mesa (mesa-24.3.4 sangat stabil untuk Adreno 630 Vulkan 1.3)'
+        required: true
+        default: 'mesa-24.3.4'
+
+jobs:
+  build-driver:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git meson ninja-build pkg-config python3-mako \
+            python3-yaml glslang-tools flex bison zip unzip curl binutils
+
+      - name: Setup Android NDK r27c (Target API 29)
+        run: |
+          curl -sL https://dl.google.com/android/repository/android-ndk-r27c-linux.zip -o ndk.zip
+          unzip -q ndk.zip
+          mv android-ndk-r27c $HOME/ndk
+
+      - name: Clone Mesa Source
+        run: |
+          git clone --depth 1 --branch ${{ github.event.inputs.mesa_tag }} \
+            https://gitlab.freedesktop.org/mesa/mesa.git mesa-src
+
+      - name: Patch Android Stubs for Runtime Display Output
+        run: |
+          cd mesa-src
+          python3 - <<'PY'
+          import re, pathlib
+
+          targets = {
+              "src/android_stub/nativewindow_stub.cpp": "libnativewindow.so",
+              "src/android_stub/hardware_stub.cpp": "libhardware.so",
+              "src/android_stub/sync_stub.cpp": "libsync.so",
+          }
+
+          func_re = re.compile(
+              r'([A-Za-z_][\w\s\*]*?)\b([A-Za-z_]\w*)\s*\(([^()]*)\)\s*\{',
+              re.MULTILINE
+          )
+
+          for path_str, so_name in targets.items():
+              p = pathlib.Path(path_str)
+              if not p.exists():
+                  continue
+              text = p.read_text()
+              if "#include <dlfcn.h>" not in text:
+                  text = "#include <dlfcn.h>\n" + text
+
+              def repl(m):
+                  ret_type = m.group(1).strip()
+                  func_name = m.group(2).strip()
+                  params = m.group(3).strip()
+                  if func_name in ("if", "for", "while", "switch"):
+                      return m.group(0)
+                  args = []
+                  if params and params != "void":
+                      for param in params.split(","):
+                          id_m = re.search(r'([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*$', param.strip())
+                          if id_m:
+                              args.append(id_m.group(1))
+                  arg_str = ", ".join(args)
+                  call_stmt = f"if (fn) {{ fn({arg_str}); return; }}" if ret_type == "void" else f"if (fn) return fn({arg_str});"
+                  inject = (
+                      f"\n   static void *lib = dlopen(\"{so_name}\", RTLD_NOW);"
+                      f"\n   static auto fn = lib ? reinterpret_cast<decltype(&{func_name})>(dlsym(lib, \"{func_name}\")) : nullptr;"
+                      f"\n   {call_stmt}"
+                  )
+                  return m.group(0) + inject
+
+              p.write_text(func_re.sub(repl, text))
+          PY
+
+      - name: Create Meson Cross File (aarch64-linux-android29)
+        run: |
+          NDK_BIN="$HOME/ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          cat <<EOF > android-aarch64-api29.txt
+          [binaries]
+          ar = '$NDK_BIN/llvm-ar'
+          c = ['$NDK_BIN/aarch64-linux-android29-clang']
+          cpp = ['$NDK_BIN/aarch64-linux-android29-clang++', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '--start-no-unused-arguments', '-static-libstdc++', '--end-no-unused-arguments']
+          c_ld = '$NDK_BIN/ld.lld'
+          cpp_ld = '$NDK_BIN/ld.lld'
+          strip = '$NDK_BIN/llvm-strip'
+
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'armv8'
+          endian = 'little'
+          EOF
+
+      - name: Compile Turnip Vulkan Driver (KGSL + API 29)
+        run: |
+          cd mesa-src
+          meson setup build-a10 \
+            --cross-file ../android-aarch64-api29.txt \
+            -Dbuildtype=release \
+            -Dplatforms=android \
+            -Dplatform-sdk-version=29 \
+            -Dandroid-stub=true \
+            -Dgallium-drivers= \
+            -Dvulkan-drivers=freedreno \
+            -Dfreedreno-kmds=kgsl \
+            -Degl=disabled \
+            -Dglx=disabled \
+            -Dgles1=disabled \
+            -Dgles2=disabled \
+            -Dopengl=false \
+            -Dllvm=disabled \
+            -Dshared-llvm=disabled \
+            -Dlibunwind=disabled \
+            -Dzstd=disabled
+          ninja -C build-a10 src/freedreno/vulkan/libvulkan_freedreno.so
+
+      - name: Verify Android 10 Compatibility & Package ADPKG
+        run: |
+          mkdir -p out
+          cp mesa-src/build-a10/src/freedreno/vulkan/libvulkan_freedreno.so out/
+          $HOME/ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip out/libvulkan_freedreno.so
+
+          if readelf -V out/libvulkan_freedreno.so | grep -E "LIBC_(R|S|T|U)"; then
+            echo "ERROR: Ditemukan simbol Android 11+!"
+            exit 1
+          fi
+
+          cat <<EOF > out/meta.json
+          {
+            "schemaVersion": 1,
+            "name": "Turnip ${{ github.event.inputs.mesa_tag }} (A10)",
+            "description": "Mesa Turnip Vulkan 1.3 compiled for Android 10 (API 29) - Adreno 630",
+            "author": "Custom A10 Build",
+            "packageVersion": "1",
+            "vendor": "Mesa",
+            "driverVersion": "${{ github.event.inputs.mesa_tag }}",
+            "minApi": 29,
+            "libraryName": "libvulkan_freedreno.so"
+          }
+          EOF
+
+          cd out
+          zip -9 ../Turnip-A10-Adreno630-${{ github.event.inputs.mesa_tag }}.zip \
+            libvulkan_freedreno.so meta.json
+
+      - name: Upload Driver ZIP Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Turnip-A10-Adreno630-Vulkan1.3
+          path: Turnip-A10-Adreno630-*.zip
